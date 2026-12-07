@@ -4,6 +4,7 @@ import static aQute.bnd.build.Container.toPaths;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedReader;
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,6 +40,9 @@ import java.util.SortedMap;
 import java.util.SortedSet;
 import java.util.StringTokenizer;
 import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -116,6 +120,8 @@ import aQute.lib.io.IO;
 import aQute.lib.strings.Strings;
 import aQute.lib.utf8properties.UTF8Properties;
 import aQute.libg.command.Command;
+import aQute.libg.filelock.ProcessLock;
+import aQute.libg.filelock.StorageLocks;
 import aQute.libg.generics.Create;
 import aQute.libg.glob.Glob;
 import aQute.libg.qtokens.QuotedTokenizer;
@@ -129,6 +135,7 @@ import aQute.libg.tuple.Pair;
 
 public class Project extends Processor {
 	private final static Logger logger = LoggerFactory.getLogger(Project.class);
+
 
 	class RefreshData implements AutoCloseable {
 		final Memoize<Parameters>				installRepositories;
@@ -181,6 +188,9 @@ public class Project extends Processor {
 	final Packages												containedPackages				= new Packages();
 	final PackageInfo											packageInfo						= new PackageInfo(this);
 	private Makefile											makefile;
+	private static final long									OUTPUT_LOCK_TIMEOUT				= TimeUnit.MINUTES
+		.toMillis(10);
+	private volatile Thread										outputLockOwner;
 	private volatile Memoize<List<org.osgi.resource.Resource>>	resources						= Memoize
 		.supplier(this::parseBuildResources);
 	private volatile RefreshData								data							= new RefreshData();
@@ -1328,6 +1338,7 @@ public class Project extends Processor {
 
 		Strategy useStrategy = overrideStrategy(attrs, strategy);
 		RepoFilter repoFilter = parseRepoFilter(attrs);
+		String requestedType = attrs.get(IdentityNamespace.CAPABILITY_TYPE_ATTRIBUTE);
 
 
 		// Hold the workspace read lock for the entire resolution. This prevents
@@ -1366,7 +1377,7 @@ public class Project extends Processor {
 						continue;
 
 					try {
-						SortedSet<Version> vs = plugin.versions(bsn);
+						SortedSet<Version> vs = versionsOf(plugin, bsn, requestedType);
 						if (vs != null) {
 							for (Version v : vs) {
 								if (!versions.containsKey(v) && versionRange.includes(v))
@@ -1394,14 +1405,18 @@ public class Project extends Processor {
 				//
 				// We have to augment the list of returned versions
 				// with info from the workspace. We use null as a marker
-				// to indicate that it is a workspace project
+				// to indicate that it is a workspace project. Workspace
+				// projects deliver bundles, so they cannot provide typed
+				// resources like Eclipse features.
 				//
 
-				SortedSet<Version> localVersions = getWorkspace().getWorkspaceRepository()
-					.versions(bsn);
-				for (Version v : localVersions) {
-					if (!versions.containsKey(v) && versionRange.includes(v))
-						versions.put(v, null);
+				if (requestedType == null) {
+					SortedSet<Version> localVersions = getWorkspace().getWorkspaceRepository()
+						.versions(bsn);
+					for (Version v : localVersions) {
+						if (!versions.containsKey(v) && versionRange.includes(v))
+							versions.put(v, null);
+					}
 				}
 
 				// Verify if we found any, if so, we use the strategy to pick
@@ -1529,10 +1544,83 @@ public class Project extends Processor {
 		if (f.getName()
 			.endsWith(".lib"))
 			container = new Container(this, bsn, range, Container.TYPE.LIBRARY, f, null, attrs, db);
+		else if (attrs != null && attrs.get(IdentityNamespace.CAPABILITY_TYPE_ATTRIBUTE) != null)
+			// any identity type attribute (e.g. an Eclipse or Karaf feature) marks a
+			// typed resource; which repository can expand it is not core's concern
+			container = new Container(this, bsn, range, Container.TYPE.TYPED_RESOURCE, f, null, attrs, db);
 		else
 			container = new Container(this, bsn, range, Container.TYPE.REPO, f, null, attrs, db);
 
 		return container;
+	}
+
+	/**
+	 * List the available versions of a bsn in a repository. When a type is
+	 * requested (e.g. {@code org.eclipse.update.feature}), the normal
+	 * {@link RepositoryPlugin#versions(String)} cannot be used since it only
+	 * lists bundles. In that case we query the repository via the OSGi
+	 * Repository API for identity capabilities carrying the requested type.
+	 *
+	 * @param plugin the repository
+	 * @param bsn the identity to look up
+	 * @param requestedType the requested identity type or null for the
+	 *            default bundle lookup
+	 */
+	private SortedSet<Version> versionsOf(RepositoryPlugin plugin, String bsn, String requestedType) throws Exception {
+		if (requestedType == null)
+			return plugin.versions(bsn);
+
+		SortedSet<Version> versions = new TreeSet<>();
+		if (!(plugin instanceof Repository repo))
+			return versions;
+
+		Requirement identity = CapReqBuilder.createIdentityRequirement(bsn, requestedType, null);
+		Map<Requirement, Collection<Capability>> providers = repo.findProviders(Collections.singleton(identity));
+		Collection<Capability> capabilities = providers != null ? providers.get(identity) : null;
+		if (capabilities == null)
+			return versions;
+
+		for (Capability capability : capabilities) {
+			Object version = capability.getAttributes()
+				.get(IdentityNamespace.CAPABILITY_VERSION_ATTRIBUTE);
+			if (version != null) {
+				versions.add(Version.parseVersion(version.toString()));
+			}
+		}
+		return versions;
+	}
+
+	/**
+	 * Expand a {@link Container.TYPE#TYPED_RESOURCE} container into its
+	 * member containers. Core bnd does not know how to interpret any
+	 * particular identity type (e.g. an Eclipse feature); it merely asks each
+	 * repository, in declaration order, whether it recognizes the container's
+	 * type, see {@link RepositoryPlugin#getTypedResourceMembers}. The first
+	 * repository that returns a non-null result wins.
+	 *
+	 * @param container the typed resource container to expand
+	 * @param visited guard against expansion cycles, keyed by {@code bsn:version}
+	 */
+	List<Container> getTypedResourceMembers(Container container, Set<String> visited) throws Exception {
+		String key = container.getBundleSymbolicName() + ":" + container.getVersion();
+		if (!visited.add(key)) {
+			warning("Detected a cycle while expanding %s, ignoring repeated occurrence", key);
+			return newList();
+		}
+
+		for (RepositoryPlugin plugin : getRepositories()) {
+			List<Container> members = plugin.getTypedResourceMembers(container, visited);
+			if (members != null)
+				return members;
+		}
+
+		List<Container> result = newList();
+		result.add(new Container(this, container.getBundleSymbolicName(), container.getVersion(), Container.TYPE.ERROR,
+			null,
+			"No repository could expand " + key + " of type "
+				+ container.getAttributes().get(IdentityNamespace.CAPABILITY_TYPE_ATTRIBUTE),
+			container.getAttributes(), null));
+		return result;
 	}
 
 	/**
@@ -1904,6 +1992,48 @@ public class Project extends Processor {
 			return files = null;
 		}
 
+		try (Closeable lock = lockOutput()) {
+			return buildLocalLocked(underTest);
+		}
+	}
+
+	/**
+	 * The target and output directories are shared with other processes that
+	 * have this workspace open, for example an IDE next to a command line
+	 * build. Hold a lock while replacing or deleting their content so that a
+	 * build does not interleave with a build or clean in another process.
+	 * <p>
+	 * The lock file is outside the directories that a clean deletes and
+	 * outside the cache of a specific bnd version, so that all bnd versions
+	 * agree on it. After a timeout the work continues without the lock.
+	 * Deleting {@code cnf/cache/locks} while another process builds defeats
+	 * the lock.
+	 *
+	 * @return the lock, or {@code null} when this thread already holds it or
+	 *         the lock is not available
+	 */
+	private Closeable lockOutput() throws InterruptedException {
+		File buildDir = getWorkspace().getBuildDir();
+		if (outputLockOwner == Thread.currentThread() || !buildDir.isDirectory())
+			return null;
+
+		File lockFile = new File(buildDir, "cache/locks/" + getName() + ".lock");
+		try {
+			ProcessLock lock = ProcessLock.lock(lockFile, OUTPUT_LOCK_TIMEOUT, TimeUnit.MILLISECONDS);
+			outputLockOwner = Thread.currentThread();
+			return () -> {
+				outputLockOwner = null;
+				lock.close();
+			};
+		} catch (TimeoutException e) {
+			warning("Continuing without the output lock of %s: %s", this, e.getMessage());
+		} catch (IOException e) {
+			warning("Continuing without the output lock %s of %s: %s", lockFile, this, e);
+		}
+		return null;
+	}
+
+	private File[] buildLocalLocked(boolean underTest) throws Exception {
 		preBuildChecks();
 
 		versionMap.clear();
@@ -2518,15 +2648,59 @@ public class Project extends Processor {
 	}
 
 	public void clean() throws Exception {
-		clean(getTargetDir(), "target");
-		clean(getSrcOutput(), "source output");
-		clean(getTestOutput(), "test output");
-		getGenerate().clean();
+		try (Closeable lock = lockOutput()) {
+			try (Closeable guard = storageGuard()) {
+				if (!usedByLaunch(getTargetDir()))
+					clean(getTargetDir(), "target");
+			}
+			clean(getSrcOutput(), "source output");
+			clean(getTestOutput(), "test output");
+			getGenerate().clean();
+		}
 
 		for (File src : getSourcePath()) {
 			IO.mkdirs(src);
 		}
 		IO.mkdirs(getTestSrc());
+	}
+
+	/**
+	 * A launch takes the lock of its framework storage under the same guard,
+	 * so no launch can lock a storage in the target between the check and the
+	 * deletion.
+	 */
+	private Closeable storageGuard() throws InterruptedException {
+		try {
+			return StorageLocks.guard(OUTPUT_LOCK_TIMEOUT, TimeUnit.MILLISECONDS);
+		} catch (TimeoutException | IOException e) {
+			warning("Cleaning %s without the storage guard: %s", this, e.getMessage());
+			return null;
+		}
+	}
+
+	/**
+	 * A running launch holds {@code <storage>.lock} next to its framework
+	 * storage, by default in the target directory. The target is kept when
+	 * it contains such a lock, when it is itself the storage, or when it is
+	 * inside the storage of a launch. Deleting a held lock file would let a
+	 * second launch share the storage.
+	 */
+	private boolean usedByLaunch(File dir) throws IOException {
+		if (!dir.exists())
+			return false;
+		Optional<File> held;
+		try {
+			held = StorageLocks.findHeld(dir.getCanonicalFile(), true, Collections.emptySet());
+		} catch (IOException e) {
+			error("Not cleaning %s because its storage locks cannot be checked: %s", dir, e);
+			return true;
+		}
+		if (held.isPresent()) {
+			error("Not cleaning %s because a running launch holds %s (%s)", dir, held.get(),
+				ProcessLock.holder(held.get()));
+			return true;
+		}
+		return false;
 	}
 
 	void clean(File dir, String type) throws IOException {
@@ -3232,8 +3406,8 @@ public class Project extends Processor {
 	// TODO test format parametsr
 
 	public void compile(boolean test) throws Exception {
-
-		Command javac = getCommonJavac(false);
+		JavacCommand jr = new JavacCommand(this);
+		Command javac = jr.getCommonJavac(false);
 		javac.add("-d", IO.absolutePath(getOutput()));
 
 		StringBuilder buildpath = new StringBuilder();
@@ -3277,7 +3451,7 @@ public class Project extends Processor {
 			compile(javac, "src");
 
 		if (test) {
-			javac = getCommonJavac(true);
+			javac = jr.getCommonJavac(true);
 			javac.add("-d", IO.absolutePath(getTestOutput()));
 
 			Collection<Container> tp = Container.flatten(getTestpath());
@@ -3371,55 +3545,7 @@ public class Project extends Processor {
 		return argFile;
 	}
 
-	private Command getCommonJavac(boolean test) throws Exception {
-		Command javac = new Command();
-		javac.add(getJavaExecutable("javac"));
-		String target = getProperty("javac.target", "1.6");
-		String profile = getProperty("javac.profile", "");
-		String source = getProperty("javac.source", "1.6");
-		String debug = getProperty("javac.debug");
-		if ("on".equalsIgnoreCase(debug) || "true".equalsIgnoreCase(debug))
-			debug = "vars,source,lines";
 
-		Parameters options = new Parameters(getProperty("java.options"), this);
-
-		boolean deprecation = isTrue(getProperty("java.deprecation"));
-
-		javac.add("-encoding", "UTF-8");
-
-		javac.add("-source", source);
-
-		javac.add("-target", target);
-
-		if (!profile.isEmpty())
-			javac.add("-profile", profile);
-
-		if (deprecation)
-			javac.add("-deprecation");
-
-		if (test || debug == null) {
-			javac.add("-g:source,lines,vars");
-		} else {
-			javac.add("-g:" + debug);
-		}
-
-		javac.addAll(options.keyList());
-
-		StringBuilder bootclasspath = new StringBuilder();
-		String bootclasspathDel = "-Xbootclasspath/p:";
-
-		Collection<Container> bcp = Container.flatten(getBootclasspath());
-		for (Container c : bcp) {
-			bootclasspath.append(bootclasspathDel)
-				.append(IO.absolutePath(c.getFile()));
-			bootclasspathDel = File.pathSeparator;
-		}
-
-		if (bootclasspath.length() != 0) {
-			javac.add(bootclasspath.toString());
-		}
-		return javac;
-	}
 
 	public String _ide(String[] args) throws IOException {
 		if (args.length < 2) {

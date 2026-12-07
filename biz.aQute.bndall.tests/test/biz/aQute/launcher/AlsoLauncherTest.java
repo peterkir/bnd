@@ -36,6 +36,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.DisabledIf;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -58,6 +60,7 @@ import aQute.bnd.test.jupiter.InjectTemporaryDirectory;
 import aQute.lib.io.IO;
 import aQute.lib.strings.Strings;
 import aQute.libg.command.Command;
+import aQute.libg.filelock.ProcessLock;
 import biz.aQute.launcher.LauncherTest.ArgumentRendering;
 import biz.aQute.resolve.Bndrun;
 
@@ -321,6 +324,63 @@ public class AlsoLauncherTest {
 
 			assertThat(p.getProperty("launch.keep")).isEqualTo("true");
 
+		}
+	}
+
+	@Test
+	public void testExportWithRunShutdownHook() throws Exception {
+		project.setProperty("-runshutdownhook", "true;timeout=23456");
+		Entry<String, Resource> export = project.export("bnd.executablejar", null);
+		assertThat(project.check()).isTrue();
+		assertThat(export).isNotNull();
+
+		try (Jar jar = new Jar(".", export.getValue()
+			.openInputStream())) {
+			Resource resource = jar.getResource("launcher.properties");
+			assertThat(resource).isNotNull();
+
+			Properties p = new Properties();
+			p.load(resource.openInputStream());
+
+			assertThat(p.getProperty("launch.shutdown.hook")).isEqualTo("true");
+			assertThat(p.getProperty("launch.shutdown.hook.timeout")).isEqualTo("23456");
+		}
+	}
+
+	@Test
+	@DisabledOnOs(OS.WINDOWS)
+	public void testShutdownHookStopsFrameworkOnSigterm() throws Exception {
+		project.setProperty("-runshutdownhook", "true;timeout=10000");
+		project.setProperty(Constants.RUNTRACE, "true");
+
+		Entry<String, Resource> export = project.export("bnd.executablejar", null);
+		assertThat(project.check()).isTrue();
+		assertThat(export).isNotNull();
+
+		File executable = new File(testDir, "shutdownhook.jar");
+		try (Jar jar = new Jar(".", export.getValue()
+			.openInputStream())) {
+			jar.write(executable);
+		}
+
+		File outputFile = new File(testDir, "shutdownhook.log");
+		Process process = new ProcessBuilder(project.getJavaExecutable("java"), "-jar", executable.getAbsolutePath())
+				.redirectErrorStream(true)
+				.redirectOutput(outputFile)
+				.start();
+		try {
+			assertThat(waitForOutput(outputFile, "Done null", 30000L)).isTrue();
+			process.destroy();
+			assertThat(process.waitFor(20000L, TimeUnit.MILLISECONDS)).isTrue();
+			String output = java.nio.file.Files.exists(outputFile.toPath())
+				? java.nio.file.Files.readString(outputFile.toPath())
+				: "";
+			assertThat(output).contains("Goodbye world");
+		} finally {
+			if (process.isAlive()) {
+				process.destroyForcibly();
+				process.waitFor(10000L, TimeUnit.MILLISECONDS);
+			}
 		}
 	}
 
@@ -838,6 +898,190 @@ public class AlsoLauncherTest {
 		}
 	}
 
+	/**
+	 * A launch must not delete or share the framework storage of a launch
+	 * that is still running. The running launch is represented by its lock.
+	 */
+	@Test
+	public void testStorageOfRunningLaunchIsNotDeleted() throws Exception {
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/lockedfw");
+		File storage = project.getFile("generated/lockedfw");
+		File marker = new File(storage, "marker");
+		IO.mkdirs(storage);
+		IO.store("in use", marker);
+
+		try (ProcessLock running = ProcessLock.tryLock(project.getFile("generated/lockedfw.lock"))
+			.orElseThrow(); ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+
+		try (ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(42);
+			assertThat(marker).doesNotExist();
+		}
+	}
+
+	/**
+	 * The storage that {@code org.osgi.framework.storage} selects is locked as
+	 * well, since the framework uses that directory and not -runstorage.
+	 */
+	@Test
+	public void testOverriddenStorageOfRunningLaunchIsLocked() throws Exception {
+		File storage = project.getFile("generated/overriddenfw");
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/ownfw");
+		project.setProperty("-runproperties", "org.osgi.framework.storage=" + storage.getAbsolutePath()
+			.replace('\\', '/'));
+		File marker = new File(project.getFile("generated/ownfw"), "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("kept", marker);
+
+		try (ProcessLock running = ProcessLock.tryLock(project.getFile("generated/overriddenfw.lock"))
+			.orElseThrow(); ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+	}
+
+	/**
+	 * Equivalent spellings of the same storage directory share one lock.
+	 */
+	@Test
+	public void testAliasedStoragePathIsLocked() throws Exception {
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/./aliasedfw/../aliasedfw/.");
+		File marker = new File(project.getFile("generated/aliasedfw"), "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("in use", marker);
+
+		try (ProcessLock running = ProcessLock.tryLock(project.getFile("generated/aliasedfw.lock"))
+			.orElseThrow(); ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+	}
+
+	/**
+	 * Another running launch owns a storage inside the directory that this
+	 * launch would delete, or a directory that contains the storage of this
+	 * launch.
+	 */
+	@Test
+	public void testStorageOverlappingAnotherLaunchIsRejected() throws Exception {
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/sharedouter");
+		File marker = new File(project.getFile("generated/sharedouter/cache/fw"), "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("in use", marker);
+
+		try (ProcessLock inner = ProcessLock.tryLock(project.getFile("generated/sharedouter/cache/fw.lock"))
+			.orElseThrow(); ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+
+		project.setProperty("-runkeep", "true");
+		project.setProperty("-runstorage", "generated/sharedouter/cache/fw");
+		try (ProcessLock outer = ProcessLock.tryLock(project.getFile("generated/sharedouter.lock"))
+			.orElseThrow(); ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+	}
+
+	/**
+	 * The lock of a storage inside the deleted working directory would be
+	 * deleted with it, so such a layout is rejected.
+	 */
+	@Test
+	public void testStorageInsideDeletedWorkingDirIsRejected() throws Exception {
+		File nested = project.getFile("generated/outerfw/cache/storage");
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/outerfw");
+		project.setProperty("-runproperties", "org.osgi.framework.storage=" + nested.getAbsolutePath()
+			.replace('\\', '/'));
+		File marker = new File(project.getFile("generated/outerfw"), "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("kept", marker);
+
+		try (ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+	}
+
+	/**
+	 * The lock of a working directory inside the cleaned framework storage
+	 * would be deleted with it, so such a layout is rejected.
+	 */
+	@Test
+	public void testWorkingDirInsideCleanedStorageIsRejected() throws Exception {
+		File outer = project.getFile("generated/outerstorage");
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/outerstorage/cache/fw");
+		project.setProperty("-runproperties", "org.osgi.framework.storage=" + outer.getAbsolutePath()
+			.replace('\\', '/'));
+		File marker = new File(outer, "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("kept", marker);
+
+		try (ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		}
+	}
+
+	/**
+	 * A launch that cannot establish the storage lock must not delete the
+	 * storage.
+	 */
+	@Test
+	public void testStorageIsNotDeletedWhenLockFails() throws Exception {
+		project.setProperty("-runkeep", "false");
+		project.setProperty("-runstorage", "generated/unlockablefw");
+		File marker = new File(project.getFile("generated/unlockablefw"), "marker");
+		IO.mkdirs(marker.getParentFile());
+		IO.store("kept", marker);
+		// a directory cannot be opened as lock file
+		IO.mkdirs(project.getFile("generated/unlockablefw.lock"));
+
+		try (ProjectLauncher l = project.getProjectLauncher()) {
+			l.setTrace(true);
+			l.getRunProperties()
+				.put("test.cmd", "exit");
+			assertThat(l.launch()).isEqualTo(ProjectLauncher.ERROR);
+			assertThat(marker).isFile();
+		} finally {
+			IO.delete(project.getFile("generated/unlockablefw.lock"));
+		}
+	}
+
 	@Test
 	public void testNoReferences() throws Exception {
 		project.setProperty("-runnoreferences", true + "");
@@ -1218,6 +1462,20 @@ public class AlsoLauncherTest {
 		}
 
 		return new String(bout.toByteArray(), StandardCharsets.UTF_8);
+	}
+
+	private boolean waitForOutput(File file, String text, long timeoutMs) throws Exception {
+		long deadline = System.currentTimeMillis() + timeoutMs;
+		while (System.currentTimeMillis() < deadline) {
+			if (file.isFile()) {
+				String output = java.nio.file.Files.readString(file.toPath());
+				if (output.contains(text)) {
+					return true;
+				}
+			}
+			Thread.sleep(100);
+		}
+		return false;
 	}
 
 	/**

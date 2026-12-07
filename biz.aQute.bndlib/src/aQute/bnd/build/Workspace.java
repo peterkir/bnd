@@ -4,6 +4,7 @@ import static aQute.bnd.exceptions.BiFunctionWithException.asBiFunction;
 import static java.lang.invoke.MethodHandles.publicLookup;
 import static java.lang.invoke.MethodType.methodType;
 
+import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -113,6 +114,7 @@ import aQute.lib.settings.Settings;
 import aQute.lib.strings.Strings;
 import aQute.lib.utf8properties.UTF8Properties;
 import aQute.lib.zip.ZipUtil;
+import aQute.libg.filelock.ProcessLock;
 import aQute.libg.glob.Glob;
 import aQute.libg.uri.URIUtil;
 import aQute.service.reporter.Reporter;
@@ -140,6 +142,23 @@ public class Workspace extends Processor {
 		final Memoize<Parameters>								gestalt;
 
 		WorkspaceData() {
+			this(true, null);
+		}
+
+		WorkspaceData(boolean startRemoteServer) {
+			this(startRemoteServer, null);
+		}
+
+		/**
+		 * @param reuseRemoteServer an already running remote workspace server to keep
+		 *            instead of starting a new one, for example on a plain refresh
+		 *            where {@code -remoteworkspace} did not change. Always starting a
+		 *            new server (with a new ephemeral port) rewrites
+		 *            {@code cnf/cache/remotews} on every refresh, which can make two
+		 *            bnd processes on the same workspace (for example Eclipse and the
+		 *            language server) perpetually refresh each other.
+		 */
+		WorkspaceData(boolean startRemoteServer, RemoteWorkspaceServer reuseRemoteServer) {
 			repositories = Memoize.supplier(Workspace.this::initRepositories);
 			libraryHandler = CloseableMemoize.closeableSupplier(() -> new LibraryHandler(Workspace.this));
 			classIndex = CloseableMemoize.closeableSupplier(() -> new WorkspaceClassIndex(Workspace.this));
@@ -150,21 +169,41 @@ public class Workspace extends Processor {
 				gestalt.mergeWith(overallGestalt, false);
 				return gestalt;
 			});
+			boolean wantsRemoteServer = startRemoteServer
+				&& (remoteWorkspaces || Processor.isTrue(getProperty(Constants.REMOTEWORKSPACE)));
 			RemoteWorkspaceServer s = null;
-			if (remoteWorkspaces || Processor.isTrue(getProperty(Constants.REMOTEWORKSPACE))) {
-				try {
-					s = new RemoteWorkspaceServer(Workspace.this);
-				} catch (IOException e) {
-					exception(e, "Could not create remote workspace %s", getBase());
+			if (wantsRemoteServer) {
+				if (reuseRemoteServer != null) {
+					s = reuseRemoteServer;
+				} else {
+					try {
+						s = new RemoteWorkspaceServer(Workspace.this);
+					} catch (IOException e) {
+						exception(e, "Could not create remote workspace %s", getBase());
+					}
 				}
+			} else if (reuseRemoteServer != null) {
+				// -remoteworkspace was turned off since the previous refresh.
+				IO.close(reuseRemoteServer);
 			}
 			this.remoteServer = s;
 		}
 
 		@Override
 		public void close() {
+			close(true);
+		}
+
+		/**
+		 * @param closeRemoteServer false when {@link #remoteServer} is still owned by
+		 *            a newer {@link WorkspaceData} that reused it, so it must not be
+		 *            shut down here.
+		 */
+		void close(boolean closeRemoteServer) {
 			IO.close(libraryHandler);
-			IO.close(remoteServer);
+			if (closeRemoteServer) {
+				IO.close(remoteServer);
+			}
 			IO.close(classIndex);
 			IO.close(externalPlugins);
 		}
@@ -1104,7 +1143,7 @@ public class Workspace extends Processor {
 	public void close() {
 		notifier.closing(this);
 		WorkspaceData oldData = data;
-		data = new WorkspaceData();
+		data = new WorkspaceData(false);
 		IO.close(oldData);
 		synchronized (cache) {
 			WeakReference<Workspace> wsr = cache.get(getBase());
@@ -1124,8 +1163,9 @@ public class Workspace extends Processor {
 
 	private void refreshData() {
 		WorkspaceData oldData = data;
-		data = new WorkspaceData();
-		oldData.close();
+		data = new WorkspaceData(true, oldData.remoteServer);
+		// the remote server, if any, is reused and now owned by the new data
+		oldData.close(false);
 	}
 
 	/**
@@ -1989,6 +2029,23 @@ public class Workspace extends Processor {
 	public Result<File> getExpandedInCache(String urn, File file) throws IOException {
 		String safeFileName = IO.toSafeFileName(urn);
 		File cache = getCache("expanded/" + safeFileName);
+
+		// The directory is deleted and expanded again when it is stale. Another
+		// process with this workspace must not see or reuse it in between.
+		File lockFile = getFile(buildDir, "cache/locks/expanded-" + Integer.toHexString(urn.hashCode()) + ".lock");
+		try (Closeable lock = buildDir.isDirectory()
+			? ProcessLock.lockOrContinue(lockFile, 2, TimeUnit.MINUTES,
+				problem -> warning("Continuing without the lock of %s: %s", urn, problem))
+			: () -> {}) {
+			return getExpandedInCacheLocked(file, cache, urn);
+		} catch (InterruptedException e) {
+			Thread.currentThread()
+				.interrupt();
+			return Result.err("interrupted while expanding %s from %s", urn, file);
+		}
+	}
+
+	private Result<File> getExpandedInCacheLocked(File file, File cache, String urn) {
 		File receiptFile = IO.getFile(cache, ".receipt");
 		if (cache.exists()) {
 			try {

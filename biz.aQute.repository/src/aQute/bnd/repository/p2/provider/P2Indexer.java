@@ -7,7 +7,11 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.URI;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
@@ -18,7 +22,10 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.jar.Manifest;
 
 import org.osgi.framework.namespace.IdentityNamespace;
 import org.osgi.resource.Capability;
@@ -30,11 +37,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import aQute.bnd.http.HttpClient;
+import aQute.bnd.osgi.Jar;
 import aQute.bnd.osgi.repository.BridgeRepository;
 import aQute.bnd.osgi.repository.BridgeRepository.ResourceInfo;
 import aQute.bnd.osgi.repository.ResourcesRepository;
 import aQute.bnd.osgi.repository.XMLResourceGenerator;
 import aQute.bnd.osgi.repository.XMLResourceParser;
+import aQute.bnd.osgi.resource.CapReqBuilder;
 import aQute.bnd.osgi.resource.ResourceBuilder;
 import aQute.bnd.osgi.resource.ResourceUtils;
 import aQute.bnd.osgi.resource.ResourceUtils.ContentCapability;
@@ -46,9 +55,11 @@ import aQute.bnd.util.repository.DownloadListenerPromise;
 import aQute.bnd.version.Version;
 import aQute.lib.io.IO;
 import aQute.libg.cryptography.MD5;
+import aQute.libg.filelock.ProcessLock;
 import aQute.p2.api.Artifact;
 import aQute.p2.api.ArtifactProvider;
 import aQute.p2.packed.Unpack200;
+import aQute.p2.provider.EclipsePlatform;
 import aQute.p2.provider.Feature;
 import aQute.p2.provider.P2Impl;
 import aQute.p2.provider.TargetImpl;
@@ -61,6 +72,11 @@ import aQute.service.reporter.Reporter;
 class P2Indexer implements Closeable {
 	private final static Logger				logger		= LoggerFactory.getLogger(P2Indexer.class);
 	private static final long				MAX_STALE	= TimeUnit.DAYS.toMillis(100);
+	/**
+	 * How long to wait for another process that reads the same repository
+	 * before the index is read without the lock.
+	 */
+	static volatile long					lockTimeout	= TimeUnit.MINUTES.toMillis(10);
 	private final Reporter					reporter;
 	private final Unpack200					processor;
 	final File								location;
@@ -68,31 +84,111 @@ class P2Indexer implements Closeable {
 	final String							name;
 	final String							urlHash;
 	final File								indexFile;
+	final File								lockFile;
 	private final HttpClient				client;
 	private final PromiseFactory			promiseFactory;
+	private final File						buildDir;
 	private volatile BridgeRepository		bridge;
 	private static final SupportingResource	RECOVERY	= new ResourceBuilder().build();
 	private static final String				ECLIPSE_FEATURE_CAPABILITY	= "org.eclipse.update.feature";
 
 	P2Indexer(Unpack200 processor, Reporter reporter, File location, HttpClient client, URI url, String name)
 		throws Exception {
+		this(processor, reporter, location, new File(location, "index.xml.gz"), client, url, name);
+	}
+
+	P2Indexer(Unpack200 processor, Reporter reporter, File location, File indexFile, HttpClient client, URI url,
+		String name) throws Exception {
+		this(processor, reporter, location, indexFile, client, url, name, null);
+	}
+
+	/**
+	 * @param buildDir the build directory (cnf) of the workspace owning the
+	 *            files of this indexer, or {@code null} when they are not owned
+	 *            by a build directory. Nothing is written once it is gone, and
+	 *            it is never recreated.
+	 */
+	P2Indexer(Unpack200 processor, Reporter reporter, File location, File indexFile, HttpClient client, URI url,
+		String name, File buildDir) throws Exception {
+		this.buildDir = buildDir == null ? null : buildDir.getAbsoluteFile();
 		this.processor = processor;
 		this.reporter = reporter;
 		this.location = location;
-		this.indexFile = new File(location, "index.xml.gz");
+		this.indexFile = indexFile;
 		this.client = client;
 		this.promiseFactory = client.promiseFactory();
 		this.url = url;
 		this.name = name;
 		this.urlHash = client.toName(url);
-		IO.mkdirs(this.location);
+		if (this.indexFile.isDirectory())
+			throw new IllegalArgumentException(this.indexFile + " is a directory, not an index file");
+		File absoluteIndex = this.indexFile.getAbsoluteFile();
+		this.lockFile = new File(absoluteIndex.getParentFile(), absoluteIndex.getName() + ".lock");
+		ensureDirectory(this.location);
 
 		validate();
 		init();
 	}
 
 	private void init() throws Exception {
-		bridge = new BridgeRepository(readRepository(indexFile));
+		bridge = new BridgeRepository(locked(() -> readRepository(indexFile)));
+	}
+
+	/**
+	 * Reading a repository validates the index and, when it is missing or
+	 * stale, downloads the artifacts and writes a new index. The lock makes
+	 * another process that uses the same index wait for that result instead
+	 * of doing the same work and replacing the index file concurrently.
+	 */
+	private <T> T locked(Callable<T> action) throws Exception {
+		ProcessLock lock = null;
+		// the lock creates missing parent directories
+		ensureDirectory(lockFile.getParentFile());
+		try {
+			lock = ProcessLock.lock(lockFile, lockTimeout, TimeUnit.MILLISECONDS);
+		} catch (TimeoutException | IOException e) {
+			if (reporter != null)
+				reporter.warning("%s: reading index %s without lock: %s", name, indexFile, e.getMessage());
+			else
+				logger.warn("{}: reading index {} without lock: {}", name, indexFile, e.getMessage());
+		}
+		try {
+			return action.call();
+		} finally {
+			IO.close(lock);
+		}
+	}
+
+	private void checkBuildDir() {
+		if (buildDir != null && !buildDir.isDirectory())
+			throw new IllegalStateException(
+				"The workspace build directory " + buildDir + " no longer exists, not creating the p2 index");
+	}
+
+	/**
+	 * Create a directory without ever recreating the build directory: the
+	 * directories below it are created one by one, which fails when it was
+	 * deleted in between.
+	 */
+	private void ensureDirectory(File dir) throws IOException {
+		checkBuildDir();
+		Path target = dir.getAbsoluteFile()
+			.toPath();
+		if (buildDir == null || !target.startsWith(buildDir.toPath())) {
+			IO.mkdirs(dir);
+			return;
+		}
+		Path path = buildDir.toPath();
+		for (Path name : buildDir.toPath()
+			.relativize(target)) {
+			path = path.resolve(name);
+			try {
+				Files.createDirectory(path);
+			} catch (FileAlreadyExistsException e) {
+				if (!Files.isDirectory(path))
+					throw e;
+			}
+		}
 	}
 
 	private void validate() {
@@ -121,7 +217,11 @@ class P2Indexer implements Closeable {
 		URI url = contentCapability.url();
 
 		final File source = client.getCacheFileFor(url);
-		final File link = new File(location, bsn + "-" + version + ".jar");
+		// Features may share bsn+version with a bundle; use a distinct link
+		// name to avoid overwriting the bundle in the cache (and vice versa)
+		boolean isFeature = ResourceUtils.hasType(resource, ECLIPSE_FEATURE_CAPABILITY);
+		final File link = new File(location, bsn + "-" + version + (isFeature ? ".feature.jar" : ".jar"));
+		checkBuildDir();
 
 		IO.createSymbolicLinkOrCopy(link, source);
 
@@ -214,12 +314,38 @@ class P2Indexer implements Closeable {
 		if (index.isFile()) {
 			try (XMLResourceParser xp = new XMLResourceParser(index.toURI())) {
 				List<Resource> resources = xp.parse();
-				if (urlHash.equals(xp.name())) {
+				if (urlHash.equals(xp.name()) && !requiresReindex(resources)) {
 					return new ResourcesRepository(resources);
 				}
 			}
 		}
 		return save(readRepository());
+	}
+
+	/**
+	 * Detect indexes written before feature requirements carried the
+	 * {@link Feature#RELATION_ATTRIBUTE} provenance marker. Such stale caches
+	 * are re-indexed once so feature expansion can distinguish members
+	 * (plugins/includes) from mere dependencies (requires).
+	 */
+	private boolean requiresReindex(List<Resource> resources) {
+		for (Resource resource : resources) {
+			if (!ResourceUtils.hasType(resource, ECLIPSE_FEATURE_CAPABILITY))
+				continue;
+
+			List<Requirement> requirements = resource.getRequirements(IdentityNamespace.IDENTITY_NAMESPACE);
+			if (requirements.isEmpty())
+				continue;
+
+			boolean marked = requirements.stream()
+				.anyMatch(req -> req.getAttributes()
+					.containsKey(Feature.RELATION_ATTRIBUTE));
+			if (!marked) {
+				logger.info("p2 index {} lacks feature relation markers, re-indexing", indexFile);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private ResourcesRepository readRepository() throws Exception {
@@ -375,14 +501,55 @@ class P2Indexer implements Closeable {
 		// Add content capability for the artifact (bundle or feature JAR)
 		rb.addFile(file, artifact.uri);
 
+		if (artifact.classifier != aQute.p2.api.Classifier.FEATURE)
+			addPlatformFilter(rb, file);
+
 		return rb.build();
 	}
 
+	/**
+	 * A bundle for a specific platform (e.g. an SWT fragment) declares it in
+	 * Eclipse-PlatformFilter; the resolver needs it to exclude other platforms.
+	 */
+	private void addPlatformFilter(ResourceBuilder rb, File file) {
+		try (Jar jar = new Jar(file)) {
+			Manifest manifest = jar.getManifest();
+			if (manifest == null)
+				return;
+
+			CapReqBuilder platform = EclipsePlatform.requirement(manifest.getMainAttributes()
+				.getValue(EclipsePlatform.FILTER_HEADER));
+			if (platform != null)
+				rb.addRequirement(platform);
+		} catch (Exception e) {
+			logger.debug("{}: cannot read {} of {}", name, EclipsePlatform.FILTER_HEADER, file, e);
+		}
+	}
+
 	private ResourcesRepository save(ResourcesRepository repository) throws IOException, Exception {
+		ensureDirectory(indexFile.getAbsoluteFile()
+			.getParentFile());
 		XMLResourceGenerator xrg = new XMLResourceGenerator();
 		xrg.repository(repository)
-			.name(urlHash)
-			.save(indexFile);
+			.name(urlHash);
+		// Not XMLResourceGenerator.save(File), it recreates missing parent
+		// directories. The temporary file fails when the directory is gone.
+		File dir = indexFile.getAbsoluteFile()
+			.getParentFile();
+		File tmp = Files.createTempFile(dir.toPath(), "index", ".xml")
+			.toFile();
+		try {
+			if (indexFile.getName()
+				.endsWith(".gz"))
+				xrg.compress();
+			try (OutputStream out = IO.outputStream(tmp)) {
+				xrg.save(out);
+			}
+			checkBuildDir();
+			IO.rename(tmp, indexFile);
+		} finally {
+			IO.delete(tmp);
+		}
 		return repository;
 	}
 
@@ -403,8 +570,10 @@ class P2Indexer implements Closeable {
 	}
 
 	void reread() throws Exception {
-		indexFile.delete();
-		init();
+		bridge = new BridgeRepository(locked(() -> {
+			indexFile.delete();
+			return readRepository(indexFile);
+		}));
 	}
 
 	/**

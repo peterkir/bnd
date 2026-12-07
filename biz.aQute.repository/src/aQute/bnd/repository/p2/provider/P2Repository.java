@@ -11,13 +11,16 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.SortedSet;
 
 import org.osgi.resource.Capability;
 import org.osgi.resource.Requirement;
 
 import aQute.bnd.annotation.plugin.BndPlugin;
+import aQute.bnd.build.Container;
 import aQute.bnd.build.Workspace;
+import aQute.bnd.build.WorkspaceLayout;
 import aQute.bnd.exceptions.Exceptions;
 import aQute.bnd.http.HttpClient;
 import aQute.bnd.osgi.repository.BaseRepository;
@@ -32,6 +35,7 @@ import aQute.lib.converter.Converter;
 import aQute.lib.io.IO;
 import aQute.p2.packed.Unpack200;
 import aQute.p2.provider.Feature;
+import aQute.p2.provider.FeatureExpander;
 import aQute.service.reporter.Reporter;
 
 /**
@@ -43,7 +47,14 @@ public class P2Repository extends BaseRepository
 	private P2Config	config;
 	private Registry	registry;
 	private Workspace	workspace;
-	private P2Indexer	p2Index;
+	private volatile P2Indexer	p2Index;
+	private static final Object	RESERVATIONS	= new Object();
+	/*
+	 * The index file and URL of this repository once it initializes, guarded
+	 * by RESERVATIONS. The url is written before the index file.
+	 */
+	private volatile File		reservedIndex;
+	private volatile URI		reservedUrl;
 	private Reporter	reporter;
 	private String		name;
 
@@ -71,14 +82,98 @@ public class P2Repository extends BaseRepository
 
 		try {
 			name = config.name(client.toName(url));
-			File location = workspace.getFile(config.location("cnf/cache/p2-" + name));
-			IO.mkdirs(location);
-			File indexFile = new File(location, "index.xml.gz");
+			String configuredLocation = config.location("cnf/cache/p2-" + name + "/");
+			File configuredFile = workspace.getFile(configuredLocation);
+			File indexFile;
+			File location;
+			if (isDirectoryLocation(configuredLocation, configuredFile)) {
+				location = configuredFile;
+				indexFile = new File(location, "index.xml.gz");
+			} else {
+				indexFile = configuredFile;
+				location = indexFile.getParentFile();
+				if (indexFile.isDirectory())
+					removeLegacyIndexDirectory(indexFile);
+			}
 
-			return new P2Indexer(new Unpack200(this.workspace), reporter, location, client, url, name);
+			String cache = config.cache();
+			if (cache != null)
+				location = workspace.getFile(cache);
+
+			reserveIndex(url, indexFile);
+			try {
+				// the build directory is captured, the workspace can switch to
+				// another one while the indexer is still running
+				File buildDir = workspace.getLayout() == WorkspaceLayout.BND ? workspace.getBuildDir() : null;
+				return new P2Indexer(new Unpack200(this.workspace), reporter, location, indexFile, client, url, name,
+					buildDir);
+			} catch (Exception | Error e) {
+				reservedIndex = null;
+				throw e;
+			}
 		} catch (Exception e) {
 			throw Exceptions.duck(e);
 		}
+	}
+
+	private static boolean isDirectoryLocation(String configuredLocation, File configuredFile) {
+		return configuredLocation.endsWith("/") || configuredLocation.endsWith("\\")
+			|| (configuredFile.isDirectory() && !isIndexFileName(configuredFile.getName()));
+	}
+
+	/**
+	 * An index is only valid for the repository URL it was created from. Two
+	 * repositories with different URLs that share an index file would rewrite
+	 * the index of each other on every initialization, so the repository that
+	 * comes second is refused.
+	 * <p>
+	 * The index is reserved before the indexer reads it, and check and
+	 * reservation are atomic across the repository instances, so that two
+	 * repositories that initialize concurrently cannot both pass the check.
+	 */
+	private void reserveIndex(URI url, File indexFile) throws Exception {
+		File canonical = indexFile.getCanonicalFile();
+		List<P2Repository> others = registry.getPlugins(P2Repository.class);
+		synchronized (RESERVATIONS) {
+			for (P2Repository other : others) {
+				File otherIndex = other.reservedIndex;
+				URI otherUrl = other.reservedUrl;
+				if (other == this || otherIndex == null || otherUrl.equals(url) || !canonical.equals(otherIndex))
+					continue;
+
+				throw new IllegalArgumentException(String.format(
+					"P2 repositories %s (%s) and %s (%s) use the same index file %s. Each would rewrite the index of the other; set a distinct location for one of them.",
+					name, url, other.name, otherUrl, indexFile));
+			}
+			reservedUrl = url;
+			reservedIndex = canonical;
+		}
+	}
+
+	private static boolean isIndexFileName(String name) {
+		return name.endsWith(".xml") || name.endsWith(".xml.gz");
+	}
+
+	/**
+	 * Earlier bnd versions always treated the location as a directory and
+	 * created {@code <location>/index.xml.gz}. Remove such a directory when
+	 * it only holds the generated index and bundle links so the index file
+	 * can be written at the configured location.
+	 */
+	private void removeLegacyIndexDirectory(File directory) throws IOException {
+		File[] children = directory.listFiles();
+		if (children != null) {
+			for (File child : children) {
+				String childName = child.getName();
+				if (!child.isFile() || !(childName.equals("index.xml.gz") || childName.endsWith(".jar")))
+					throw new IllegalArgumentException(directory
+						+ " is a directory, not an index file, and contains other files than a generated index; remove it or change the location");
+			}
+		}
+		if (reporter != null)
+			reporter.warning("Replacing the index directory %s of an earlier bnd version by an index file",
+				directory);
+		IO.delete(directory);
 	}
 
 	@Override
@@ -137,6 +232,15 @@ public class P2Repository extends BaseRepository
 			.findProviders(requirements);
 	}
 
+	/**
+	 * Expand an Eclipse feature container into its member bundles, see
+	 * {@link FeatureExpander#getMembers}.
+	 */
+	@Override
+	public List<Container> getTypedResourceMembers(Container container, Set<String> visited) throws Exception {
+		return FeatureExpander.getMembers(this, container, visited);
+	}
+
 	@Override
 	public File getRoot() throws Exception {
 		P2Indexer index = getP2Index();
@@ -150,6 +254,7 @@ public class P2Repository extends BaseRepository
 
 	@Override
 	public void close() throws IOException {
+		reservedIndex = null;
 		IO.close(p2Index);
 	}
 
@@ -165,8 +270,9 @@ public class P2Repository extends BaseRepository
 				Map<String, Runnable> menu = new LinkedHashMap<>();
 				menu.put("Refresh from " + p2Index.url, () -> {
 					try {
+						// may wait for another process, so outside the workspace lock
+						p2Index.reread();
 						workspace.writeLocked(() -> {
-							p2Index.reread();
 							workspace.refresh();
 							return null;
 						});
